@@ -95,6 +95,7 @@ function buildSchema(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS strategies (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
+      hash TEXT,
       text TEXT NOT NULL UNIQUE,
       title TEXT NOT NULL,
       tags TEXT NOT NULL DEFAULT '',
@@ -121,6 +122,23 @@ function buildSchema(db) {
     CREATE INDEX IF NOT EXISTS idx_strategies_risk ON strategies(risk_level);
     CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
   `);
+  ensureHashColumn(db);
+}
+
+/**
+ * 兼容老库：早期版本的 strategies 表没有 hash 列（分享链接用的稳定标识）。
+ * 写连接每次打开时补列 + 补索引；存量行由 scripts/migrateHashes.js 回填。
+ */
+function ensureHashColumn(db) {
+  const cols = db.prepare('PRAGMA table_info(strategies)').all();
+  if (!cols.some(c => c.name === 'hash')) {
+    try {
+      db.exec('ALTER TABLE strategies ADD COLUMN hash TEXT');
+    } catch (e) {
+      if (!/duplicate column/i.test(e.message)) throw e;
+    }
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_strategies_hash ON strategies(hash)');
 }
 
 /** 写连接：只给"本次有变化"的分片用 */
@@ -176,6 +194,7 @@ function prepareEntry(text, usage, maxUsage) {
 
   return {
     text,
+    hash: textHash(text),
     title: shortTitle(text),
     tags: ',' + tags.join(',') + ',',
     categories: ',' + categories.join(',') + ',',
@@ -212,17 +231,18 @@ function rescoreUsage(row, usage, maxUsage) {
 function prepareStatements(db) {
   return {
     exist: db.prepare(
-      'SELECT usage, complexity_score, diversity_score, has_fundamental FROM strategies WHERE text = ?'
+      'SELECT usage, hash, complexity_score, diversity_score, has_fundamental FROM strategies WHERE text = ?'
     ),
     touch: db.prepare(
       'UPDATE strategies SET usage = @usage, usage_score = @usageScore, composite_score = @compositeScore WHERE text = @text'
     ),
+    setHash: db.prepare('UPDATE strategies SET hash = @hash WHERE text = @text'),
     insert: db.prepare(`
       INSERT OR IGNORE INTO strategies
-        (text, title, tags, categories, style, buy_timing, sell_timing, holding_period,
+        (hash, text, title, tags, categories, style, buy_timing, sell_timing, holding_period,
          risk_level, stop_loss, take_profit, usage, segments, usage_score, complexity_score,
          diversity_score, has_fundamental, composite_score)
-      VALUES (@text, @title, @tags, @categories, @style, @buyTiming, @sellTiming, @holdingPeriod,
+      VALUES (@hash, @text, @title, @tags, @categories, @style, @buyTiming, @sellTiming, @holdingPeriod,
          @riskLevel, @stopLoss, @takeProfit, @usage, @segments, @usageScore, @complexityScore,
          @diversityScore, @hasFundamental, @compositeScore)
     `),
@@ -234,6 +254,8 @@ function writeChunk(stmts, chunk, maxUsage, stats) {
   for (const e of chunk) {
     const row = stmts.exist.get(e.text);
     if (row) {
+      // 老数据没回填过 hash 时顺手补上，分享链接才不会 404
+      if (!row.hash) stmts.setHash.run({ hash: e.row.hash, text: e.text });
       const newUsage = Math.max(row.usage || 0, e.usage || 0);
       if (newUsage > (row.usage || 0)) {
         stmts.touch.run({ ...rescoreUsage(row, newUsage, maxUsage), text: e.text });
@@ -446,6 +468,8 @@ module.exports = {
   applyEntries,
   applyEntriesAsync,
   prepareEntry,
+  buildSchema,
+  ensureHashColumn,
   writeMeta,
   readMeta,
   maxUsageFromMeta,

@@ -14,9 +14,12 @@
     "watch:stop": "bash scripts/daemon.sh stop",
     "watch:logs": "bash scripts/daemon.sh logs",
     "conditions": "node scripts/buildConditions.js",
+    "hashes": "node scripts/migrateHashes.js",
     "ai": "node scripts/aiEnrich.js",
     "start": "node src/server.js",
     "dev": "node src/server.js",
+    "docker:rebuild": "bash scripts/docker-rebuild.sh",
+    "docker:rebuild:full": "bash scripts/docker-rebuild.sh --no-cache",
     "watch:em-dry": "node scripts/watch.js --em-dry",
     "watch:em-baseline": "node scripts/watch.js --em-baseline"
   },

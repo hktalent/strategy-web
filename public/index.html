@@ -26,7 +26,10 @@
   .tag:hover { opacity: 0.85; }
   .strategy-card { background: #fff; border-radius: 8px; padding: 14px 18px; margin-bottom: 10px; border: 1px solid #ebeef5; transition: box-shadow 0.2s; }
   .strategy-card:hover { box-shadow: 0 2px 12px rgba(0,0,0,0.06); }
-  .strategy-card .title { font-weight: 600; color: #303133; margin-bottom: 8px; line-height: 1.5; }
+  .strategy-card .title { font-weight: 600; color: #303133; margin-bottom: 8px; line-height: 1.5; display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+  .strategy-card .title a { color: #303133; text-decoration: none; }
+  .strategy-card .title a:hover { color: #409eff; text-decoration: underline; }
+  .strategy-card .title .open-tip { font-size: 11px; color: #c0c4cc; font-weight: normal; }
   .strategy-card .text { color: #606266; font-size: 13px; line-height: 1.6; max-height: 48px; overflow: hidden; cursor: pointer; transition: max-height 0.3s; }
   .strategy-card .text.expanded { max-height: 1000px; }
   .meta-row { display: flex; gap: 14px; margin-top: 10px; flex-wrap: wrap; align-items: center; }
@@ -118,8 +121,12 @@ const state = {
   pageSize: 30,
 };
 
-async function loadMeta() {
-  const r = await fetch('/api/meta');
+function fmtScore(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n.toFixed(3) : '—';
+}
+
+async function loadMeta() {  const r = await fetch('/api/meta');
   META = await r.json();
   document.getElementById('stats').textContent =
     `共 ${META.totalStrategies.toLocaleString()} 条策略 · 累计使用 ${META.totalUsage.toLocaleString()} 次 · ${META.categories.length} 大类 · ${Object.keys(META.tagStats).length} 个标签`;
@@ -127,6 +134,7 @@ async function loadMeta() {
 }
 
 function renderSidebar() {
+  if (!META) return; // meta 未就绪时先跳过，避免首屏并发赛跑把列表渲染打断
   const sb = document.getElementById('sidebar');
   sb.innerHTML = '';
   // 全部大类快捷
@@ -216,19 +224,21 @@ async function refresh() {
     const myId = idx++;
     return `
     <div class="strategy-card">
-      <div class="title">${s.title}
+      <div class="title">
+        <a href="${s.url}" target="_blank" rel="noopener" title="打开这条策略的独立页面">${s.title}</a>
         <span class="toggle-conds" data-id="${myId}" data-text="${encodeURIComponent(s.text)}">▸ 拆分看子条件</span>
       </div>
       <div class="text" onclick="this.classList.toggle('expanded')">${s.text}</div>
       <div class="sub-conds" id="conds_${myId}"></div>
       <div class="meta-row">
-        <span class="badge badge-composite">综合 ${s.compositeScore}</span>
+        <span class="badge badge-composite">综合 ${fmtScore(s.compositeScore)}</span>
         <span class="badge badge-usage">使用 ${s.usage} 次</span>
         <span class="badge badge-seg">${s.segments} 个条件</span>
         ${s.hasFundamental ? '<span class="badge badge-fund">含财务</span>' : ''}
         <span class="badge" style="background:#f4f4f5;color:#71717a">${s.style}</span>
         <span class="badge" style="background:${s.riskLevel==='高'?'#fef2f2':s.riskLevel==='中'?'#fffbeb':'#f0fdf4'};color:${s.riskLevel==='高'?'#dc2626':s.riskLevel==='中'?'#d97706':'#16a34a'}">风险${s.riskLevel}</span>
         ${s.tags.map(t => `<span class="tag" style="cursor:default">${t}</span>`).join('')}
+        <button class="copy-btn link-btn" data-url="${location.origin}${s.url}" data-path="${s.url}" title="复制这条策略的分享链接">🔗 链接</button>
         <button class="copy-btn" data-text="${encodeURIComponent(s.text)}" title="复制完整策略文本">📋 复制</button>
       </div>
       <div class="advice" style="margin-top:8px;padding:8px 12px;background:#f8fafc;border-radius:6px;font-size:12px;color:#475569;line-height:1.7">
@@ -292,6 +302,30 @@ document.addEventListener('click', async (e) => {
     return;
   }
 
+  const linkBtn = e.target.closest('.link-btn');
+  if (linkBtn) {
+    const url = linkBtn.dataset.url;
+    const done = () => {
+      linkBtn.textContent = '✓ 链接已复制';
+      linkBtn.classList.add('copied');
+      setTimeout(() => { linkBtn.textContent = '🔗 链接'; linkBtn.classList.remove('copied'); }, 1500);
+    };
+    try {
+      await navigator.clipboard.writeText(url);
+      done();
+    } catch {
+      // 非 https / 无剪贴板权限时退化为手动复制
+      const ta = document.createElement('textarea');
+      ta.value = url;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+      done();
+    }
+    return;
+  }
+
   const btn = e.target.closest('.copy-btn');
   if (!btn) return;
   const text = decodeURIComponent(btn.dataset.text);
@@ -321,8 +355,10 @@ document.getElementById('reset').onclick = () => {
   refresh();
 };
 
-loadMeta();
-refresh();
+// meta 先就绪再渲染列表，避免两路请求互相踩
+loadMeta()
+  .catch(err => { console.error('meta 加载失败', err); })
+  .then(() => refresh());
 </script>
 </body>
 </html>

@@ -12,9 +12,12 @@ strategy-web/
 │   ├── tagRules.js        # 标签规则库（关键词 → 标签 + 大类）
 │   ├── buildIndex.js      # 核心构建（规范化→去重→打标签→评分→分片写库）+ 增量写入 API
 │   ├── indexer.js         # 增量索引引擎（队列 / 防抖合并 / 分块事务 / xgTj 差分）
+│   ├── strategyPage.js    # 单条策略详情页（/s/<hash> 分享落地页，服务端直出）
 │   └── server.js          # Express API（fan-out 查所有分片，mtime 自动重开）
 ├── scripts/
 │   ├── import.js          # 一次性全量导入
+│   ├── migrateHashes.js   # 回填分享标识 hash（老库一次性 / 幂等）
+│   ├── docker-rebuild.sh   # 一键重新编译镜像 / 重启容器 / 健康检查 / 失败回滚
 │   ├── watch.js           # 常驻增量监听（单实例锁、启动补齐、优雅退出）
 │   ├── daemon.sh          # start/stop/restart/status/logs 后台守护
 │   └── install-launchd.sh # 交给 launchd：开机自启 + 崩溃自动拉起
@@ -212,14 +215,26 @@ npm run watch:em-baseline   # 重建水线（历史全部跳过），用于回�
     - 响应带 `queryMode`（`and` / `or` / `none`）与 `fragments`（片段数），前端据此提示。
   - `minUsage`：使用次数下限（新增策略多为 0 次，设成 ≥1 会把它们全过滤掉）
   - `sort`：`compositeScore | usage | segments | diversityScore`（驼峰、下划线两种写法都接受）
-- `GET /api/strategy/:id` — 单条详情
+  - 列表每一项都带 `hash` 与 `url`（形如 `/s/12da90b1c1e1`），前端直接用来拼分享链接
+- `GET /api/strategy/:id` — 单条详情（`id` 只在分片内唯一，仅供调试；对外分享请用 hash）
+- `GET /api/strategy/hash/:hash` — 按分享标识取单条详情
+
+## 单条策略分享链接
+
+每条策略都有独立地址：`/s/<hash>`，例如 `https://<域名>/s/12da90b1c1e1`。
+
+- `hash = md5(text)` 前 12 位，**只由策略文本决定**：文本不变则链接永久有效，重导、重建索引、换分片数都不会漂；
+- 分片号可由 hash 首字节直接算出（`parseInt(hash.slice(0,2),16) % SHARD_COUNT`），因此一条 SQL 命中，无需扫全库；
+- 该地址服务端直出 HTML（含 `og:title` / `og:description`），微信、飞书、QQ 里发出去能显示标题和摘要，打开即是完整策略（原文、评分、标签、买卖/止损建议、子条件拆解）；
+- 列表卡片标题即链接，右侧「🔗 链接」按钮复制绝对地址；详情页也有「复制分享链接」；
+- 老库缺 `hash` 列时，`npm run hashes` 一次性回填（幂等，可与 watch 同时跑）；服务端对未回填的行还有兜底现算，不会 404。
 
 ## Web 界面
 
 - 左侧：按大类分组的标签云（带计数），点击标签即筛选（AND）
 - 顶部：关键词、排序、最低使用次数
 - 列表：综合分徽章、使用次数、条件数、"含财务"标记、所有命中标签
-- 点击策略文本展开全文
+- 点击策略文本展开全文；点标题进入该策略的独立页面，点「🔗 链接」复制分享地址
 
 ---
 
@@ -245,7 +260,12 @@ npm run watch:em-baseline   # 重建水线（历史全部跳过），用于回�
 ```bash
 cd ~/MyWork/strategy-web
 
-# 首次或改代码/依赖后：构建并后台启动
+# ★ 一键：重新编译镜像 → 更新容器 → 重启 → 健康检查 → 冒烟验证（失败自动回滚）
+./scripts/docker-rebuild.sh
+npm run docker:rebuild            # 等价写法
+npm run docker:rebuild:full       # --no-cache 全量重建（改了依赖 / 排查诡异问题时用）
+
+# 手动方式（脚本内部就是这么做的）
 docker compose up -d --build
 
 # 仅重启容器（未改镜像，例如调整 restart/端口映射前先 down）
@@ -258,6 +278,20 @@ docker compose logs -f --tail=100
 # 停止 / 删除容器（数据目录不受影响）
 docker compose down
 ```
+
+脚本（`scripts/docker-rebuild.sh`）做的事与可调项：
+
+| 阶段 | 行为 |
+| --- | --- |
+| 前置检查 | docker 守护进程、compose 版本、compose 文件；先把当前镜像打成 `strategy-web:rollback` 存档 |
+| 构建 | `docker compose build`（`--no-cache` 走全量），打印耗时与新镜像 ID |
+| 重启 | `docker compose up -d --remove-orphans`，按新镜像重建容器 |
+| 健康检查 | 轮询容器 `HEALTHCHECK`，默认最多等 120s（`HEALTH_TIMEOUT=180 ./scripts/docker-rebuild.sh`） |
+| 冒烟验证 | `/api/meta` 有量、`/` 200、`/api/strategies` 返回 `hash`、`/s/<hash>` 200、容器内自检 |
+| 失败处理 | 任一步失败 → 镜像回滚到 `strategy-web:rollback` 并重建容器，退出码 1 |
+| 收尾 | 打印 `docker compose ps` 与镜像列表；`--prune` 清悬空镜像，`--logs` 跟踪日志 |
+
+退出码：`0` 成功、`1` 失败（已尝试回滚）、`2` 前置条件不满足。`BASE_URL` 可覆盖默认的 `http://127.0.0.1:3000`。
 
 ### 验证
 

@@ -8,8 +8,9 @@ const express = require('express');
 const fs = require('fs');
 const path = require('path');
 const Database = require('better-sqlite3');
-const { DATA_DIR, SHARD_COUNT, shardPath, normalizeText } = require('./buildIndex');
+const { DATA_DIR, SHARD_COUNT, shardPath, normalizeText, textHash } = require('./buildIndex');
 const { splitConditions } = require('../scripts/buildConditions');
+const { renderStrategyPage, renderNotFound } = require('./strategyPage');
 
 const app = express();
 app.use(express.json());
@@ -190,7 +191,8 @@ app.get('/api/strategies', (req, res) => {
   function runQuery(whereSql, params, extraSelect = '', extraOrder = '') {
     let total = 0;
     const candidates = [];
-    for (const s of shards) {
+    for (let si = 0; si < shards.length; si++) {
+      const s = shards[si];
       if (!s) continue;
       const cnt = s.db.prepare(`SELECT COUNT(*) c FROM strategies s ${whereSql}`).get(params).c;
       total += cnt;
@@ -198,6 +200,8 @@ app.get('/api/strategies', (req, res) => {
         const rows = s.db
           .prepare(`SELECT * ${extraSelect} FROM strategies s ${whereSql} ${extraOrder || orderSql} LIMIT ?`)
           .all(params, ps);
+        // 打上分片号，便于定位/排查（分享链接只用 hash）
+        rows.forEach(r => { r.__shard = si; });
         candidates.push(...rows);
       }
     }
@@ -251,8 +255,12 @@ app.get('/api/strategies', (req, res) => {
 });
 
 function rowify(r) {
+  // hash 缺失（老行未回填）时按文本现算，保证每条策略一定有可分享地址
+  const hash = r.hash || textHash(r.text);
   return {
     id: r.id,
+    hash,
+    url: `/s/${hash}`,
     title: r.title,
     text: r.text,
     usage: r.usage,
@@ -273,6 +281,56 @@ function rowify(r) {
     hasFundamental: !!r.has_fundamental,
   };
 }
+
+/* ------------------------- 分享链接：按 hash 定位单条策略 ------------------------- */
+// hash = md5(text) 前 12 位（见 buildIndex.textHash），由 hash 首字节可直接算出分片，
+// 所以一次索引查询即可命中，无需扫全库；策略文本不变则链接永久有效。
+const HASH_RE = /^[0-9a-f]{12}$/;
+
+function shardOfHash(hash) {
+  return parseInt(hash.slice(0, 2), 16) % SHARD_COUNT;
+}
+
+function findByHash(hash) {
+  if (!HASH_RE.test(hash)) return null;
+  const si = shardOfHash(hash);
+  const s = shards[si];
+  if (!s) return null;
+  const hit = s.db.prepare('SELECT * FROM strategies WHERE hash = ?').get(hash);
+  if (hit) return { row: hit, shard: si };
+  // 兜底：历史行未回填 hash 时，在本分片里按文本现算（仅 1/8 数据量，秒回）
+  for (const r of s.db.prepare("SELECT * FROM strategies WHERE hash IS NULL OR hash = ''").iterate()) {
+    if (textHash(r.text) === hash) {
+      r.hash = hash;
+      return { row: r, shard: si };
+    }
+  }
+  return null;
+}
+
+function baseOrigin(req) {
+  const proto = req.headers['x-forwarded-proto'] || req.protocol || 'http';
+  const host = req.headers['x-forwarded-host'] || req.get('host');
+  return host ? `${proto}://${host}` : '';
+}
+
+// 分享落地页：直接渲染完整策略，别人打开就是这个地址
+app.get('/s/:hash', (req, res) => {
+  ensureShardsFresh();
+  const found = findByHash(String(req.params.hash || '').toLowerCase());
+  if (!found) return res.status(404).type('html').send(renderNotFound(req.params.hash));
+  res.type('html').send(
+    renderStrategyPage(rowify(found.row), { origin: baseOrigin(req) })
+  );
+});
+
+// 供前端/第三方调用：按 hash 取 JSON
+app.get('/api/strategy/hash/:hash', (req, res) => {
+  ensureShardsFresh();
+  const found = findByHash(String(req.params.hash || '').toLowerCase());
+  if (!found) return res.status(404).json({ error: 'not found' });
+  res.json(rowify(found.row));
+});
 
 app.get('/api/strategy/:id', (req, res) => {
   ensureShardsFresh();
